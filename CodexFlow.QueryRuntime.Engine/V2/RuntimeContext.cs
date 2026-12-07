@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using CodexFlow.QueryRuntime.Protocol;
 
@@ -158,6 +159,13 @@ public sealed record RuntimeContextOptions
 
     public int MaxTotalBlobBytes { get; init; } = 8_388_608;
 
+    /// <summary>
+    /// Maximum number of reactive compaction retries within a single Step when the
+    /// model provider rejects the request with <see cref="RuntimeErrorCategory.ContextOverflow"/>
+    /// and <see cref="TruncationPolicy"/> is <see cref="RuntimeContextTruncationPolicy.Allow"/>.
+    /// </summary>
+    public int MaxReactiveCompactionsPerStep { get; init; } = 1;
+
     internal void Validate()
     {
         if (MaxContextTokens <= 0 || MaxItemTokens <= 0 || MaxToolResultTokens <= 0 ||
@@ -174,6 +182,10 @@ public sealed record RuntimeContextOptions
         if (MaxBlobBytes > MaxTotalBlobBytes)
         {
             throw new ArgumentException("A single C5 history blob cannot exceed the total blob budget.", nameof(RuntimeContextOptions));
+        }
+        if (MaxReactiveCompactionsPerStep is < 0 or > 3)
+        {
+            throw new ArgumentOutOfRangeException(nameof(MaxReactiveCompactionsPerStep), "MaxReactiveCompactionsPerStep must be in [0, 3].");
         }
         if (!Enum.IsDefined(TruncationPolicy))
         {
@@ -855,6 +867,8 @@ public static class RuntimeTokenEstimator
            Estimate(tool.InputSchema.GetRawText());
 }
 
+internal sealed class RuntimeContextBudgetExceededException(string message) : InvalidOperationException(message);
+
 public sealed class RuntimeContextManager : IRuntimeContextManager
 {
     public RuntimeContextManager(RuntimeContextOptions? options = null)
@@ -889,25 +903,45 @@ public sealed class RuntimeContextManager : IRuntimeContextManager
         string? requiredToolName,
         int reservedToolTokens,
         double estimateScale)
+        => PrepareCore(history, objective, requiredToolName, reservedToolTokens, Options.MaxContextTokens, estimateScale);
+
+    internal PreparedRuntimeContext PrepareWithBudgetOverride(
+        RuntimeHistorySnapshot history,
+        string objective,
+        string? requiredToolName,
+        int reservedToolTokens,
+        int effectiveMaxContextTokens)
+    {
+        var minMax = Math.Min(Options.MaxContextTokens, reservedToolTokens + 256);
+        var boundedMax = Math.Clamp(effectiveMaxContextTokens, minMax, Options.MaxContextTokens);
+        return PrepareCore(history, objective, requiredToolName, reservedToolTokens, boundedMax, estimateScale: 1.0);
+    }
+
+    private PreparedRuntimeContext PrepareCore(
+        RuntimeHistorySnapshot history,
+        string objective,
+        string? requiredToolName,
+        int reservedToolTokens,
+        int maxContextTokens,
+        double estimateScale)
     {
         ArgumentNullException.ThrowIfNull(history);
         ArgumentException.ThrowIfNullOrWhiteSpace(objective);
-        if (reservedToolTokens < 0 || reservedToolTokens >= Options.MaxContextTokens)
+        if (reservedToolTokens < 0 || reservedToolTokens >= maxContextTokens)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(reservedToolTokens),
-                $"C5 tool schemas require {reservedToolTokens} estimated tokens, leaving no message budget within {Options.MaxContextTokens} tokens.");
+                $"C5 tool schemas require {reservedToolTokens} estimated tokens, leaving no message budget within {maxContextTokens} tokens.");
         }
         var scale = double.IsFinite(estimateScale) && estimateScale > 1.0 ? Math.Min(estimateScale, MaxEstimateScale) : 1.0;
-        var messageBudget = Options.MaxContextTokens - reservedToolTokens;
+        var messageBudget = maxContextTokens - reservedToolTokens;
         if (scale > 1.0)
         {
             // (estimate + reserved) * scale <= window. The floor keeps a tiny window from calibrating itself to nothing.
             messageBudget = Math.Max(
-                (int)(Options.MaxContextTokens / scale) - reservedToolTokens,
+                (int)(maxContextTokens / scale) - reservedToolTokens,
                 Math.Min(messageBudget, MinCalibratedMessageBudget));
         }
-
         var allTokens = history.Messages.Sum(static entry => RuntimeTokenEstimator.Estimate(entry.Message));
         if (allTokens <= messageBudget)
         {
@@ -936,7 +970,7 @@ public sealed class RuntimeContextManager : IRuntimeContextManager
         IReadOnlyList<RuntimeHistoryMessage> selected;
         RuntimeHistoryMessage[] omitted;
         string summary;
-        if (SelectAtStableBoundary(history, objective, requiredToolName, messageBudget) is { } stable)
+        if (SelectAtStableBoundary(history, objective, requiredToolName, maxContextTokens, messageBudget) is { } stable)
         {
             (selected, omitted, summary) = stable;
         }
@@ -973,7 +1007,8 @@ public sealed class RuntimeContextManager : IRuntimeContextManager
         var estimated = messages.Sum(RuntimeTokenEstimator.Estimate);
         if (estimated > messageBudget)
         {
-            throw new InvalidOperationException("The deterministic C5 context projection exceeded its hard budget.");
+            throw new RuntimeContextBudgetExceededException(
+                $"The deterministic C5 context projection ({estimated} tokens) exceeded its message budget ({messageBudget} tokens).");
         }
         var events = new RuntimeContextEvent[]
         {
@@ -1020,6 +1055,7 @@ public sealed class RuntimeContextManager : IRuntimeContextManager
         RuntimeHistorySnapshot history,
         string objective,
         string? requiredToolName,
+        int maxContextTokens,
         int messageBudget)
     {
         var entries = history.Messages;
@@ -1053,7 +1089,7 @@ public sealed class RuntimeContextManager : IRuntimeContextManager
 
         // The stride ignores the per-Step tool reservation so a changed tool set
         // does not move the candidate boundaries.
-        long stride = Math.Max(1, Options.MaxContextTokens * 2L / 5);
+        long stride = Math.Max(1, maxContextTokens * 2L / 5);
         // A fixed summary budget keeps the summary text identical while the tail grows.
         var summaryTokenBudget = Math.Max(0, Math.Min(Options.SummaryTokens, messageBudget / 4) - 4);
         var nextThreshold = stride;
@@ -1198,47 +1234,88 @@ public sealed class RuntimeContextManager : IRuntimeContextManager
             }
         }
 
-        var groups = new List<IReadOnlyList<RuntimeHistoryMessage>>();
+        static IReadOnlyList<RuntimeHistoryMessage> ExpandToolClosure(
+            RuntimeHistoryMessage seed,
+            Dictionary<string, RuntimeHistoryMessage> calls,
+            Dictionary<string, RuntimeHistoryMessage> results)
+        {
+            var group = new Dictionary<RuntimeHistoryMessageId, RuntimeHistoryMessage> { [seed.Id] = seed };
+            var queue = new Queue<RuntimeHistoryMessage>();
+            queue.Enqueue(seed);
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                foreach (var call in current.Message.Items.OfType<RuntimeToolCallItem>())
+                {
+                    if (results.TryGetValue(call.Call.InvocationId.Value, out var resultEntry) &&
+                        group.TryAdd(resultEntry.Id, resultEntry))
+                    {
+                        queue.Enqueue(resultEntry);
+                    }
+                }
+                foreach (var result in current.Message.Items.OfType<RuntimeToolResultItem>())
+                {
+                    if (calls.TryGetValue(result.Result.InvocationId.Value, out var callEntry) &&
+                        group.TryAdd(callEntry.Id, callEntry))
+                    {
+                        queue.Enqueue(callEntry);
+                    }
+                }
+            }
+            return group.Values.ToArray();
+        }
+
+        // Mandatory groups (latest user message + system instructions) are evaluated
+        // against the full messageBudget so summary reservation never crowds them out.
+        var mandatoryGroups = new List<IReadOnlyList<RuntimeHistoryMessage>>();
         var latestUser = history.Messages.LastOrDefault(static entry => entry.Message.Role == RuntimeMessageRole.User);
         if (latestUser != null)
         {
-            groups.Add([latestUser]);
+            mandatoryGroups.Add(ExpandToolClosure(latestUser, calls, results));
         }
         foreach (var system in history.Messages.Where(static entry => entry.Message.Role == RuntimeMessageRole.System))
         {
-            groups.Add([system]);
-        }
-        foreach (var (id, callEntry) in calls.Where(pair => !results.ContainsKey(pair.Key)))
-        {
-            groups.Add([callEntry]);
-        }
-        foreach (var entry in history.Messages.TakeLast(Options.RecentTrajectoryMessages).Reverse())
-        {
-            var group = new Dictionary<RuntimeHistoryMessageId, RuntimeHistoryMessage> { [entry.Id] = entry };
-            foreach (var call in entry.Message.Items.OfType<RuntimeToolCallItem>())
-            {
-                if (results.TryGetValue(call.Call.InvocationId.Value, out var resultEntry))
-                {
-                    group[resultEntry.Id] = resultEntry;
-                }
-            }
-            foreach (var result in entry.Message.Items.OfType<RuntimeToolResultItem>())
-            {
-                if (calls.TryGetValue(result.Result.InvocationId.Value, out var callEntry))
-                {
-                    group[callEntry.Id] = callEntry;
-                }
-            }
-            groups.Add(group.Values.ToArray());
+            mandatoryGroups.Add(ExpandToolClosure(system, calls, results));
         }
 
-        var reserve = Math.Min(Options.SummaryTokens, messageBudget / 4);
         var used = 0;
-        foreach (var group in groups)
+        foreach (var group in mandatoryGroups)
         {
             var newEntries = group.Where(entry => !selected.Contains(entry.Id)).ToArray();
             var cost = newEntries.Sum(static entry => RuntimeTokenEstimator.Estimate(entry.Message));
-            if (newEntries.Length == 0 || used + cost > messageBudget - reserve)
+            if (newEntries.Length == 0)
+            {
+                continue;
+            }
+            if (used + cost > messageBudget)
+            {
+                throw new RuntimeContextBudgetExceededException(
+                    $"Required system/user context ({used + cost} tokens) exceeds the message budget ({messageBudget} tokens).");
+            }
+            foreach (var entry in newEntries)
+            {
+                selected.Add(entry.Id);
+            }
+            used += cost;
+        }
+
+        var optionalGroups = new List<IReadOnlyList<RuntimeHistoryMessage>>();
+        foreach (var (id, callEntry) in calls.Where(pair => !results.ContainsKey(pair.Key)))
+        {
+            optionalGroups.Add(ExpandToolClosure(callEntry, calls, results));
+        }
+        foreach (var entry in history.Messages.TakeLast(Options.RecentTrajectoryMessages).Reverse())
+        {
+            optionalGroups.Add(ExpandToolClosure(entry, calls, results));
+        }
+
+        var reserve = Math.Min(Options.SummaryTokens, messageBudget / 4);
+        var optionalBudget = Math.Max(used, messageBudget - reserve);
+        foreach (var group in optionalGroups)
+        {
+            var newEntries = group.Where(entry => !selected.Contains(entry.Id)).ToArray();
+            var cost = newEntries.Sum(static entry => RuntimeTokenEstimator.Estimate(entry.Message));
+            if (newEntries.Length == 0 || used + cost > optionalBudget)
             {
                 continue;
             }
@@ -1249,7 +1326,54 @@ public sealed class RuntimeContextManager : IRuntimeContextManager
             used += cost;
         }
 
+        EnsureToolPairIntegrity(selected, history.Messages, calls, results);
         return Array.AsReadOnly(history.Messages.Where(entry => selected.Contains(entry.Id)).ToArray());
+    }
+
+    private static void EnsureToolPairIntegrity(
+        HashSet<RuntimeHistoryMessageId> selected,
+        IReadOnlyList<RuntimeHistoryMessage> messages,
+        Dictionary<string, RuntimeHistoryMessage> calls,
+        Dictionary<string, RuntimeHistoryMessage> results)
+    {
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var entry in messages)
+            {
+                if (!selected.Contains(entry.Id))
+                {
+                    continue;
+                }
+                var broken = false;
+                foreach (var call in entry.Message.Items.OfType<RuntimeToolCallItem>())
+                {
+                    if (results.TryGetValue(call.Call.InvocationId.Value, out var resultEntry) &&
+                        !selected.Contains(resultEntry.Id))
+                    {
+                        broken = true;
+                        break;
+                    }
+                }
+                if (!broken)
+                {
+                    foreach (var result in entry.Message.Items.OfType<RuntimeToolResultItem>())
+                    {
+                        if (!calls.TryGetValue(result.Result.InvocationId.Value, out var callEntry) ||
+                            !selected.Contains(callEntry.Id))
+                        {
+                            broken = true;
+                            break;
+                        }
+                    }
+                }
+                if (broken && selected.Remove(entry.Id))
+                {
+                    changed = true;
+                }
+            }
+        }
     }
 
     private static string BuildSummary(
@@ -1288,16 +1412,17 @@ public sealed class RuntimeContextManager : IRuntimeContextManager
                         break;
                     case RuntimeToolCallItem call:
                     {
-                        // The call line names the tool and its arguments, so the model can
+                        // The call line names the tool and its distinguishing arguments, so the model can
                         // tell which work is already done instead of repeating it.
-                        var label = $"{call.Call.Name} {Snippet(call.Call.Arguments.GetRawText(), 32)}";
+                        var label = $"{call.Call.Name} {FormatCompactArguments(call.Call.Arguments, 64)}";
                         if (!omittedResults.TryGetValue(call.Call.InvocationId.Value, out var result))
                         {
                             outstanding.Add($"{label} (no result yet)");
                         }
                         else if (result.Success)
                         {
-                            completed.Add($"{label} => {Snippet(result.Text, 64)}");
+                            var truncTag = result.Details?.Truncated == true ? " [truncated]" : string.Empty;
+                            completed.Add($"{label}{truncTag} => {Snippet(result.Text, 64)}");
                         }
                         else
                         {
@@ -1307,8 +1432,11 @@ public sealed class RuntimeContextManager : IRuntimeContextManager
                     }
                     case RuntimeToolResultItem result when !omittedCalls.Contains(result.Result.InvocationId.Value):
                         // Its call is still visible, so the id is enough to pair them.
+                        var resultTruncTag = result.Result.Success && result.Result.Details?.Truncated == true
+                            ? " [truncated]"
+                            : string.Empty;
                         (result.Result.Success ? completed : failures).Add(
-                            $"{result.Result.InvocationId.Value} => {Snippet(result.Result.Error?.Message ?? result.Result.Text, 64)}");
+                            $"{result.Result.InvocationId.Value}{resultTruncTag} => {Snippet(result.Result.Error?.Message ?? result.Result.Text, 64)}");
                         break;
                 }
             }
@@ -1361,6 +1489,59 @@ public sealed class RuntimeContextManager : IRuntimeContextManager
         {
             builder.Append("- ").AppendLine(value);
         }
+    }
+
+    private static string FormatCompactArguments(JsonElement arguments, int maxTokens = 64)
+    {
+        if (arguments.ValueKind != JsonValueKind.Object)
+        {
+            return Snippet(arguments.GetRawText(), maxTokens);
+        }
+
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+        {
+            Indented = false,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        }))
+        {
+            writer.WriteStartObject();
+            foreach (var prop in arguments.EnumerateObject().OrderBy(static p => p.Name, StringComparer.Ordinal))
+            {
+                writer.WritePropertyName(prop.Name);
+                WriteCompactArgumentValue(writer, prop.Value);
+            }
+            writer.WriteEndObject();
+        }
+        return RuntimeHistory.Bound(Encoding.UTF8.GetString(buffer.WrittenSpan), maxTokens, out _);
+    }
+
+    private static void WriteCompactArgumentValue(Utf8JsonWriter writer, JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.String)
+        {
+            var text = string.Join(' ', (value.GetString() ?? string.Empty)
+                .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            if (text.Length > 40 && (text.Contains('/') || text.Contains('\\')))
+            {
+                writer.WriteStringValue("…" + text[^36..]);
+            }
+            else if (text.Length > 48)
+            {
+                writer.WriteStringValue(text[..45] + "…");
+            }
+            else
+            {
+                writer.WriteStringValue(text);
+            }
+            return;
+        }
+        if (value.ValueKind is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null)
+        {
+            value.WriteTo(writer);
+            return;
+        }
+        writer.WriteStringValue(Snippet(value.GetRawText(), 24));
     }
 
     private static string Snippet(string? value, int maxTokens = 96)

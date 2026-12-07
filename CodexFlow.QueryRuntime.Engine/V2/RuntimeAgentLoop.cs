@@ -116,6 +116,9 @@ public sealed class RuntimeAgentLoop
         }
         var finalText = checkpoint?.FinalText ?? string.Empty;
         var checkedContextEvents = 0;
+        var duplicateCounts = request.DuplicateToolCallPolicy == null
+            ? null
+            : SeedDuplicateToolCallCounts(history.ToMessages());
 
         try
         {
@@ -269,6 +272,15 @@ public sealed class RuntimeAgentLoop
                             "tool_catalog_context_budget_exhausted",
                             ex.Message));
                 }
+                catch (RuntimeContextBudgetExceededException ex)
+                {
+                    throw new RuntimeAgentLoopFailure(
+                        RuntimeTerminationReason.FailClosed,
+                        new RuntimeError(
+                            RuntimeErrorCategory.ContextOverflow,
+                            "context_budget_exceeded",
+                            ex.Message));
+                }
                 catch (Exception ex)
                 {
                     throw new RuntimeAgentLoopFailure(
@@ -359,6 +371,49 @@ public sealed class RuntimeAgentLoop
                     finalText,
                     token).ConfigureAwait(false);
 
+                var maxReactiveCompactions = contextManager is RuntimeContextManager &&
+                    contextManager.Options.TruncationPolicy == RuntimeContextTruncationPolicy.Allow
+                        ? contextManager.Options.MaxReactiveCompactionsPerStep
+                        : 0;
+                Func<int, RuntimeModelRequest, CancellationToken, Task<(RuntimeModelRequest Request, int EstimatedTokens)?>>? tryReactiveCompact =
+                    maxReactiveCompactions <= 0
+                        ? null
+                        : async (currentTokens, currentRequest, cancelToken) =>
+                        {
+                            var concreteManager = (RuntimeContextManager)contextManager;
+                            var targetMax = Math.Max(
+                                preparedContext.ReservedToolTokens + 256,
+                                (int)(currentTokens * 0.70));
+                            PreparedRuntimeContext compacted;
+                            try
+                            {
+                                compacted = concreteManager.PrepareWithBudgetOverride(
+                                    historySnapshot,
+                                    request.Objective,
+                                    requiredToolName,
+                                    preparedContext.ReservedToolTokens,
+                                    targetMax);
+                            }
+                            catch (RuntimeContextBudgetExceededException)
+                            {
+                                return null;
+                            }
+                            if (compacted.EstimatedTokens >= currentTokens)
+                            {
+                                return null;
+                            }
+                            foreach (var evt in compacted.Events)
+                            {
+                                contextEvents.Add(evt);
+                                if (request.ContextEventSink != null)
+                                {
+                                    await request.ContextEventSink.OnEventAsync(evt, cancelToken).ConfigureAwait(false);
+                                }
+                            }
+                            checkedContextEvents = contextEvents.Count;
+                            return (currentRequest with { Messages = compacted.Messages }, compacted.EstimatedTokens);
+                        };
+
                 RuntimeModelOutput output;
                 try
                 {
@@ -368,7 +423,9 @@ public sealed class RuntimeAgentLoop
                         attempt.AttemptId.Value,
                         request.ModelRetryPolicy,
                         token,
-                        repairEligible: request.ToolCallRepair != null && !forcedToolFree && stepTools.Count > 0)
+                        repairEligible: request.ToolCallRepair != null && !forcedToolFree && stepTools.Count > 0,
+                        maxReactiveCompactions: maxReactiveCompactions,
+                        tryReactiveCompact: tryReactiveCompact)
                         .ConfigureAwait(false);
                 }
                 catch (ToolCallRepairCandidate candidate)
@@ -449,6 +506,7 @@ public sealed class RuntimeAgentLoop
                         request,
                         stepContext,
                         handle,
+                        duplicateCounts,
                         token).ConfigureAwait(false);
                     session = execution.Session;
                     session = RuntimeStateReducer.TransitionStep(
@@ -652,10 +710,15 @@ public sealed class RuntimeAgentLoop
         string runAttemptId,
         RuntimeRetryPolicy? retryPolicy,
         CancellationToken ct,
-        bool repairEligible = false)
+        bool repairEligible = false,
+        int maxReactiveCompactions = 0,
+        Func<int, RuntimeModelRequest, CancellationToken, Task<(RuntimeModelRequest Request, int EstimatedTokens)?>>? tryReactiveCompact = null)
     {
-        // Only populated with a retry policy, so legacy outputs are unchanged.
+        // Only populated with a retry policy or reactive compaction, so legacy outputs are unchanged.
         List<RuntimeWarning>? retryWarnings = null;
+        var activeRequest = step.ModelRequest;
+        var currentEstimatedTokens = step.PreparedContext?.EstimatedTokens ?? 0;
+        var reactiveCompactions = 0;
         while (true)
         {
             session = RuntimeStateReducer.RecordModelAttempt(session, step.StepId);
@@ -669,12 +732,12 @@ public sealed class RuntimeAgentLoop
                 // legacy clients keep the original call shape and no ordinal.
                 var stream = _modelClient is IRuntimeModelAttemptClient attemptClient
                     ? attemptClient.StreamAsync(
-                        step.ModelRequest,
+                        activeRequest,
                         new RuntimeModelAttemptContext(
                             session.ActiveTurn!.Steps[^1].ModelAttempts,
                             runAttemptId),
                         ct)
-                    : _modelClient.StreamAsync(step.ModelRequest, ct);
+                    : _modelClient.StreamAsync(activeRequest, ct);
                 await foreach (var runtimeEvent in stream.ConfigureAwait(false))
                 {
                     validator.Apply(runtimeEvent);
@@ -701,6 +764,33 @@ public sealed class RuntimeAgentLoop
                     }
                 }
                 validator.Complete();
+                var hasToolCalls = items.OfType<RuntimeToolCallItem>().Any();
+                var hasText = items.OfType<RuntimeTextItem>().Any(static item => !string.IsNullOrEmpty(item.Text));
+                if (retryPolicy is { RetryEmptyResponse: true } &&
+                    validator.StopReason != RuntimeModelStopReason.Cancelled &&
+                    !hasToolCalls &&
+                    !hasText &&
+                    session.ActiveTurn!.Steps[^1].ModelAttempts <= step.Budget.MaxModelRetries)
+                {
+                    var failedAttempt = session.ActiveTurn!.Steps[^1].ModelAttempts;
+                    var delay = retryPolicy.ComputeDelay(failedAttempt);
+                    (retryWarnings ??= []).Add(new RuntimeWarning(
+                        "model_retry_empty_response",
+                        $"Model attempt {failedAttempt} completed with empty output; " +
+                        $"retrying after {(long)delay.TotalMilliseconds} ms."));
+                    if (delay > TimeSpan.Zero)
+                    {
+                        try
+                        {
+                            await Task.Delay(delay, _timeProvider, ct).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            throw new RuntimeAgentLoopCancelled(session);
+                        }
+                    }
+                    continue;
+                }
                 if (retryWarnings != null)
                 {
                     warnings.InsertRange(0, retryWarnings);
@@ -737,6 +827,27 @@ public sealed class RuntimeAgentLoop
                         throw new RuntimeAgentLoopCancelled(session);
                     }
                 }
+                continue;
+            }
+            catch (RuntimeModelClientException ex) when (
+                ex.Error.Category == RuntimeErrorCategory.ContextOverflow &&
+                validator.EventCount == 0 &&
+                reactiveCompactions < maxReactiveCompactions &&
+                tryReactiveCompact != null &&
+                session.ActiveTurn!.Steps[^1].ModelAttempts <= step.Budget.MaxModelRetries)
+            {
+                var compacted = await tryReactiveCompact(currentEstimatedTokens, activeRequest, ct).ConfigureAwait(false);
+                if (compacted is not { } next)
+                {
+                    throw new RuntimeAgentLoopFailure(RuntimeTerminationReason.Error, ex.Error, session);
+                }
+                reactiveCompactions++;
+                (retryWarnings ??= []).Add(new RuntimeWarning(
+                    "reactive_context_compaction",
+                    $"Provider rejected context size ({currentEstimatedTokens} estimated tokens); " +
+                    $"compacted to {next.EstimatedTokens} estimated tokens and retried."));
+                activeRequest = next.Request;
+                currentEstimatedTokens = next.EstimatedTokens;
                 continue;
             }
             catch (RuntimeModelStreamValidationException ex) when (
@@ -1032,6 +1143,7 @@ public sealed class RuntimeAgentLoop
         RuntimeAgentLoopRequest request,
         RuntimeStepContext step,
         RuntimeTurnHandle? handle,
+        Dictionary<string, int>? duplicateCounts,
         CancellationToken ct)
     {
         if (request.ToolPipeline != null)
@@ -1041,6 +1153,7 @@ public sealed class RuntimeAgentLoop
                 request,
                 step,
                 handle,
+                duplicateCounts,
                 ct).ConfigureAwait(false);
         }
 
@@ -1085,6 +1198,32 @@ public sealed class RuntimeAgentLoop
                 results.Add(result);
                 fatalError ??= result.Error;
                 continue;
+            }
+
+            int? duplicateCallCount = null;
+            if (duplicateCounts != null && request.DuplicateToolCallPolicy is { } dupPolicy)
+            {
+                var dupKey = DuplicateCallKey(
+                    descriptor.CanonicalName,
+                    RuntimeToolArgumentNormalizer.ComputeCanonicalDigest(call.Arguments));
+                var nextCount = duplicateCounts.GetValueOrDefault(dupKey) + 1;
+                duplicateCounts[dupKey] = nextCount;
+                if (nextCount >= dupPolicy.BlockAfterCount)
+                {
+                    var blocked = DuplicateBlockedResult(call, nextCount - 1);
+                    session = RuntimeStateReducer.TransitionTool(
+                        session,
+                        step.StepId,
+                        call.InvocationId,
+                        RuntimeToolInvocationStatus.Denied,
+                        blocked);
+                    results.Add(blocked);
+                    continue;
+                }
+                if (nextCount >= dupPolicy.WarnAfterCount)
+                {
+                    duplicateCallCount = nextCount;
+                }
             }
 
             var executionContext = new RuntimeToolExecutionContext(
@@ -1298,6 +1437,11 @@ public sealed class RuntimeAgentLoop
                     ex.Message);
             }
 
+            if (duplicateCallCount is { } dupOrdinal && toolResult.Success && request.DuplicateToolCallPolicy is { } activeDupPolicy)
+            {
+                toolResult = AppendDuplicateToolWarning(toolResult, dupOrdinal, activeDupPolicy.BlockAfterCount);
+            }
+
             session = RuntimeStateReducer.TransitionTool(
                 session,
                 step.StepId,
@@ -1317,11 +1461,13 @@ public sealed class RuntimeAgentLoop
         RuntimeAgentLoopRequest request,
         RuntimeStepContext step,
         RuntimeTurnHandle? handle,
+        Dictionary<string, int>? duplicateCounts,
         CancellationToken ct)
     {
         var invocations = session.ActiveTurn!.Steps[^1].ToolInvocations ?? [];
         var results = new RuntimeToolResult?[invocations.Count];
         var prepared = new List<(int Index, RuntimePreparedToolInvocation Invocation)>();
+        var warnedCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         RuntimeError? fatalError = null;
         var exposedTools = step.ModelRequest.Tools.ToDictionary(
             static descriptor => descriptor.CanonicalName,
@@ -1427,6 +1573,29 @@ public sealed class RuntimeAgentLoop
                 continue;
             }
 
+            if (duplicateCounts != null && request.DuplicateToolCallPolicy is { } dupPolicy)
+            {
+                var dupKey = DuplicateCallKey(plan.Plan.ToolCanonicalName, plan.Plan.NormalizedArgumentsDigest);
+                var nextCount = duplicateCounts.GetValueOrDefault(dupKey) + 1;
+                duplicateCounts[dupKey] = nextCount;
+                if (nextCount >= dupPolicy.BlockAfterCount)
+                {
+                    var blocked = DuplicateBlockedResult(call, nextCount - 1);
+                    session = RuntimeStateReducer.TransitionTool(
+                        session,
+                        step.StepId,
+                        call.InvocationId,
+                        RuntimeToolInvocationStatus.Denied,
+                        blocked);
+                    results[index] = blocked;
+                    continue;
+                }
+                if (nextCount >= dupPolicy.WarnAfterCount)
+                {
+                    warnedCounts[call.InvocationId.Value] = nextCount;
+                }
+            }
+
             if (plan.RequiresApproval)
             {
                 session = RuntimeStateReducer.TransitionTool(
@@ -1512,7 +1681,7 @@ public sealed class RuntimeAgentLoop
                 prepared.Select(item => new RuntimeScheduledToolInvocation(
                     item.Invocation.Plan!.Concurrency,
                     token => request.ToolPipeline!.ExecuteAsync(item.Invocation, executionContext, token),
-                    item.Invocation.Plan.ToolCanonicalName,
+                    $"session:{request.SessionId.Value}:tool:{item.Invocation.Plan.ToolCanonicalName}",
                     item.Invocation.Plan.WorkspaceIdentity))
                     .ToArray(),
                 ct).ConfigureAwait(false);
@@ -1520,6 +1689,12 @@ public sealed class RuntimeAgentLoop
             {
                 var (resultIndex, plan) = prepared[preparedIndex];
                 var result = ValidateToolResult(plan.Call, executed[preparedIndex]);
+                if (result.Success &&
+                    warnedCounts.TryGetValue(plan.Call.InvocationId.Value, out var dupOrdinal) &&
+                    request.DuplicateToolCallPolicy is { } activeDupPolicy)
+                {
+                    result = AppendDuplicateToolWarning(result, dupOrdinal, activeDupPolicy.BlockAfterCount);
+                }
                 session = RuntimeStateReducer.TransitionTool(
                     session,
                     step.StepId,
@@ -2223,14 +2398,51 @@ public sealed class RuntimeAgentLoop
                       RuntimeErrorCategory.ApprovalTimeout
         };
 
+    private static Dictionary<string, int> SeedDuplicateToolCallCounts(IReadOnlyList<RuntimeMessage> messages)
+    {
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var message in messages)
+        {
+            foreach (var callItem in message.Items.OfType<RuntimeToolCallItem>())
+            {
+                var key = DuplicateCallKey(
+                    callItem.Call.Name,
+                    RuntimeToolArgumentNormalizer.ComputeCanonicalDigest(callItem.Call.Arguments));
+                counts[key] = counts.GetValueOrDefault(key) + 1;
+            }
+        }
+        return counts;
+    }
+
+    private static string DuplicateCallKey(string toolName, string canonicalArgumentsDigest)
+        => $"{toolName.Trim().ToLowerInvariant()}\n{canonicalArgumentsDigest}";
+
+    private static RuntimeToolResult DuplicateBlockedResult(RuntimeToolCall call, int priorCount)
+        => FailureResult(
+            call,
+            RuntimeErrorCategory.PolicyDenied,
+            "duplicate_tool_call_blocked",
+            $"Duplicate tool call '{call.Name}' blocked after {priorCount} identical invocation(s).",
+            text: $"[loop guard] Tool '{call.Name}' was already called {priorCount} time(s) with identical arguments. Do not repeat the same call; use existing observations, change arguments, or produce your final answer.");
+
+    private static RuntimeToolResult AppendDuplicateToolWarning(
+        RuntimeToolResult result,
+        int occurrenceCount,
+        int blockAfterCount)
+    {
+        var warning = $"\n[loop guard warning: identical tool call repeated ({occurrenceCount}/{blockAfterCount}); avoid repeating the same arguments.]";
+        return result with { Text = string.Concat(result.Text ?? string.Empty, warning) };
+    }
+
     private static RuntimeToolResult FailureResult(
         RuntimeToolCall call,
         RuntimeErrorCategory category,
         string code,
-        string message)
+        string message,
+        string? text = null)
         => new(
             call.InvocationId,
-            null,
+            text,
             false,
             new RuntimeError(category, code, message),
             Details: new RuntimeToolResultDetails(category switch
@@ -2295,6 +2507,7 @@ public sealed class RuntimeAgentLoop
         RuntimeResponseFormats.Validate(request.ModelParameters, nameof(request));
         request.ToolFinalization?.Validate();
         request.ModelRetryPolicy?.Validate();
+        request.DuplicateToolCallPolicy?.Validate();
         request.ToolCallRepair?.Validate();
         if (request.ToolCallRepair != null && request.Tools.Count > 0 && request.Budget.MaxSteps < 2)
         {

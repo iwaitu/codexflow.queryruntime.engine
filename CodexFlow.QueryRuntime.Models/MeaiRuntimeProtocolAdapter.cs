@@ -1,4 +1,7 @@
+using System.Buffers;
 using System.Collections;
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CodexFlow.QueryRuntime.Protocol;
@@ -123,11 +126,54 @@ public static class MeaiRuntimeProtocolAdapter
             RuntimeToolCallItem call => ToMeaiToolCall(call.Call),
             RuntimeToolResultItem result => new FunctionResultContent(
                 result.Result.InvocationId.Value,
-                result.Result.Text),
-            RuntimeArtifactItem => throw new RuntimeProtocolAdapterException(
-                "Artifact conversion requires a provider-specific adapter."),
+                FormatToolResultForModel(result.Result)),
+            RuntimeArtifactItem artifact => new TextContent(
+                $"[artifact: {artifact.Artifact.Path} ({artifact.Artifact.MediaType ?? "application/octet-stream"}, sha256:{artifact.Artifact.Digest ?? "none"})]"),
             _ => throw new RuntimeProtocolAdapterException($"Unsupported Runtime item: {item.GetType().Name}")
         };
+
+    private static string? FormatToolResultForModel(RuntimeToolResult result)
+    {
+        if (!string.IsNullOrWhiteSpace(result.Text))
+        {
+            return result.Text;
+        }
+        if (result.Success)
+        {
+            return result.Text;
+        }
+
+        var error = result.Error;
+        var message = !string.IsNullOrWhiteSpace(error?.Message)
+            ? error.Message
+            : !string.IsNullOrWhiteSpace(result.Details?.StandardError)
+                ? result.Details!.StandardError!
+                : "Tool execution failed.";
+        var code = string.IsNullOrWhiteSpace(error?.Code) ? "tool_failed" : error.Code;
+        var category = error?.Category.ToString() ?? nameof(RuntimeErrorCategory.ToolFailed);
+
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions
+        {
+            Indented = false,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        }))
+        {
+            writer.WriteStartObject();
+            writer.WriteBoolean("ok", false);
+            writer.WriteStartObject("error");
+            writer.WriteString("category", category);
+            writer.WriteString("code", code);
+            writer.WriteString("message", message);
+            writer.WriteEndObject();
+            if (result.Details is { } details)
+            {
+                writer.WriteString("outcome", details.Outcome.ToString());
+            }
+            writer.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
 
     private static RuntimeToolCall ToProtocolToolCall(FunctionCallContent call)
         => new RuntimeToolCall(

@@ -742,4 +742,195 @@ public sealed class RuntimeToolPipelineTests
         {
         }
     }
+
+    [Fact]
+    public void ArgumentNormalizer_SupportsDefsRefAnyOfOneOfAndCoerceSafe()
+    {
+        var schema = Json("""
+            {
+              "type": "object",
+              "$defs": {
+                "range": {
+                  "type": "object",
+                  "properties": {
+                    "start": { "type": "integer" },
+                    "ratio": { "type": "number" },
+                    "strict": { "type": "boolean" }
+                  },
+                  "required": ["start"],
+                  "additionalProperties": false
+                }
+              },
+              "properties": {
+                "window": { "$ref": "#/$defs/range" },
+                "filter": {
+                  "anyOf": [
+                    { "type": "string" },
+                    { "type": "integer" }
+                  ]
+                },
+                "mode": {
+                  "oneOf": [
+                    { "type": "string", "enum": ["fast", "deep"] },
+                    { "type": "integer", "enum": [1, 2] }
+                  ]
+                }
+              },
+              "required": ["window"],
+              "additionalProperties": false
+            }
+            """);
+
+        // Strict mode rejects float/string coercion for integer and boolean.
+        Assert.Throws<RuntimeToolPreparationException>(() =>
+            RuntimeToolArgumentNormalizer.NormalizeAndValidate(
+                schema,
+                Json("""{"window":{"start":10.0,"strict":"true"},"filter":"ok","mode":"fast"}"""),
+                RuntimeToolArgumentValidationMode.Strict));
+
+        // CoerceSafe mode normalizes 10.0 -> 10, "3.14" -> 3.14, "true" -> true, and resolves $ref/anyOf/oneOf.
+        var coerced = RuntimeToolArgumentNormalizer.NormalizeAndValidate(
+            schema,
+            Json("""{"window":{"start":10.0,"ratio":"3.14","strict":"TRUE"},"filter":"ok","mode":"fast"}"""),
+            RuntimeToolArgumentValidationMode.CoerceSafe);
+
+        var win = coerced.Value.GetProperty("window");
+        Assert.Equal(JsonValueKind.Number, win.GetProperty("start").ValueKind);
+        Assert.Equal(10, win.GetProperty("start").GetInt64());
+        Assert.Equal(3.14, win.GetProperty("ratio").GetDouble(), 3);
+        Assert.True(win.GetProperty("strict").GetBoolean());
+
+        // Invalid string still fails even in CoerceSafe mode.
+        Assert.Throws<RuntimeToolPreparationException>(() =>
+            RuntimeToolArgumentNormalizer.NormalizeAndValidate(
+                schema,
+                Json("""{"window":{"start":"abc"}}"""),
+                RuntimeToolArgumentValidationMode.CoerceSafe));
+    }
+
+    [Fact]
+    public async Task Pipeline_CoerceSafePassesNormalizedArgumentsToToolExecution()
+    {
+        JsonElement? received = null;
+        var tool = Tool(
+            "read_window",
+            schema: Json("""
+                {
+                  "type": "object",
+                  "properties": { "start": { "type": "integer" }, "flag": { "type": "boolean" } },
+                  "required": ["start", "flag"],
+                  "additionalProperties": false
+                }
+                """),
+            invoke: (invocation, _, _) =>
+            {
+                received = invocation.NormalizedArguments.Clone();
+                return ValueTask.FromResult(Success(invocation.OriginalCall.InvocationId.Value, "ok"));
+            });
+        var pipeline = new RuntimeToolExecutionPipeline(
+            new RuntimeToolRegistry([tool]),
+            new RuntimeAllowToolPolicy(),
+            sandboxes: null,
+            timeProvider: null,
+            nonceFactory: null,
+            RuntimeToolArgumentValidationMode.CoerceSafe);
+
+        var prepared = await pipeline.PrepareAsync(
+            Call("1", "read_window", """{"start":"42","flag":"false"}"""),
+            Context(),
+            TestContext.Current.CancellationToken);
+        Assert.Equal(RuntimeToolPreparationKind.Ready, prepared.Kind);
+
+        var result = await pipeline.ExecuteAsync(prepared, Context(), TestContext.Current.CancellationToken);
+        Assert.True(result.Success);
+        Assert.Equal(42, received!.Value.GetProperty("start").GetInt64());
+        Assert.False(received.Value.GetProperty("flag").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Pipeline_TruncatesLargeOutputWithHeadTailAndNoticeWithinUtf8Limit()
+    {
+        var headMarker = "HEAD_中文开头_";
+        var tailMarker = "_TAIL_中文结尾";
+        var payload = headMarker + new string('A', 600) + tailMarker;
+        const int limit = 300;
+        var pipeline = Pipeline([Tool(
+            "big_read",
+            limits: new RuntimeToolLimits(TimeSpan.FromSeconds(2), limit),
+            invoke: (invocation, _, _) => ValueTask.FromResult(new RuntimeToolResult(
+                invocation.OriginalCall.InvocationId,
+                payload,
+                true)))]);
+
+        var prepared = await pipeline.PrepareAsync(
+            Call("1", "big_read", "{}"),
+            Context(),
+            TestContext.Current.CancellationToken);
+        var result = await pipeline.ExecuteAsync(prepared, Context(), TestContext.Current.CancellationToken);
+
+        Assert.True(result.Details!.Truncated);
+        Assert.NotNull(result.Text);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(result.Text!) <= limit);
+        Assert.StartsWith(headMarker, result.Text, StringComparison.Ordinal);
+        Assert.Contains("output truncated", result.Text, StringComparison.Ordinal);
+        Assert.EndsWith(tailMarker, result.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AgentLoop_SerialToolLocksAreSessionScopedAndDoNotBlockAcrossSessions()
+    {
+        var active = 0;
+        var maxActive = 0;
+        var bothEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tool = Tool(
+            "serial_read",
+            concurrency: RuntimeToolConcurrency.Serial,
+            invoke: async (invocation, _, ct) =>
+            {
+                var current = Interlocked.Increment(ref active);
+                maxActive = Math.Max(maxActive, current);
+                if (current == 2)
+                {
+                    bothEntered.TrySetResult();
+                }
+                await bothEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Interlocked.Decrement(ref active);
+                return Success(invocation.OriginalCall.InvocationId.Value, "ok");
+            });
+        var pipeline = new RuntimeToolExecutionPipeline(
+            new RuntimeToolRegistry([tool]),
+            new RuntimeAllowToolPolicy());
+
+        RuntimeAgentLoopRequest CreateLoopRequest(string sessionId) => new(
+            new RuntimeSessionId(sessionId),
+            new RuntimeTurnId($"turn-{sessionId}"),
+            "run serial_read",
+            [new RuntimeMessage(RuntimeMessageRole.User, [new RuntimeTextItem("go")])],
+            pipeline.Descriptors,
+            new RuntimeModelParameters(),
+            new RuntimePolicySnapshot("v1", "test"),
+            new RuntimeEnvironmentSnapshot("local", "ws", "h"),
+            new RuntimeBudgetSnapshot(2, 2))
+        {
+            ToolPipeline = pipeline
+        };
+
+        var model1 = new QueueModelClient(
+        [
+            [new RuntimeToolCallEvent(Call("c1", "serial_read", "{}")), new RuntimeModelCompletedEvent(RuntimeModelStopReason.ToolCall)],
+            [new RuntimeTextDeltaEvent("done-1"), new RuntimeModelCompletedEvent(RuntimeModelStopReason.EndTurn)]
+        ]);
+        var model2 = new QueueModelClient(
+        [
+            [new RuntimeToolCallEvent(Call("c2", "serial_read", "{}")), new RuntimeModelCompletedEvent(RuntimeModelStopReason.ToolCall)],
+            [new RuntimeTextDeltaEvent("done-2"), new RuntimeModelCompletedEvent(RuntimeModelStopReason.EndTurn)]
+        ]);
+
+        var results = await Task.WhenAll(
+            new RuntimeAgentLoop(model1).RunAsync(CreateLoopRequest("s1"), ct: TestContext.Current.CancellationToken),
+            new RuntimeAgentLoop(model2).RunAsync(CreateLoopRequest("s2"), ct: TestContext.Current.CancellationToken));
+
+        Assert.Equal(2, maxActive);
+        Assert.All(results, r => Assert.Equal(RuntimeTurnStatus.Completed, r.Status));
+    }
 }

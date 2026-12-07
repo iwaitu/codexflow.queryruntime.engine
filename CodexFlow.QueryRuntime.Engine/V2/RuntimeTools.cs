@@ -1,6 +1,9 @@
+using System.Buffers;
 using System.Collections.Frozen;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using CodexFlow.QueryRuntime.Protocol;
@@ -251,12 +254,30 @@ public sealed class RuntimeToolRouter(IRuntimeToolRegistry registry)
         => _registry.TryGet(canonicalName, out tool);
 }
 
+public enum RuntimeToolArgumentValidationMode
+{
+    Strict = 0,
+    CoerceSafe = 1
+}
+
 public static class RuntimeToolArgumentNormalizer
 {
+    private const int MaxSchemaDepth = 64;
+
     public static RuntimeNormalizedArguments NormalizeAndValidate(
         JsonElement schema,
         JsonElement arguments)
+        => NormalizeAndValidate(schema, arguments, RuntimeToolArgumentValidationMode.Strict);
+
+    public static RuntimeNormalizedArguments NormalizeAndValidate(
+        JsonElement schema,
+        JsonElement arguments,
+        RuntimeToolArgumentValidationMode mode)
     {
+        if (!Enum.IsDefined(mode))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode));
+        }
         ValidateSchema(schema);
         if (arguments.ValueKind != JsonValueKind.Object)
         {
@@ -266,8 +287,8 @@ public static class RuntimeToolArgumentNormalizer
                 "Tool arguments must be a JSON object."));
         }
 
-        ValidateValue(schema, arguments, "$");
-        var normalizedBytes = Canonicalize(arguments);
+        var normalizedInput = ValidateAndNormalizeValue(schema, schema, arguments, "$", mode, depth: 0);
+        var normalizedBytes = Canonicalize(normalizedInput);
         using var document = JsonDocument.Parse(normalizedBytes);
         var normalized = document.RootElement.Clone();
         var digest = Convert.ToHexString(SHA256.HashData(normalizedBytes)).ToLowerInvariant();
@@ -283,14 +304,27 @@ public static class RuntimeToolArgumentNormalizer
         {
             throw new ArgumentException("Tool input schema must be a JSON Schema object with type=object.");
         }
-        ValidateSchemaNode(schema, "$");
+        ValidateSchemaNode(schema, "$", depth: 0);
     }
 
-    private static void ValidateSchemaNode(JsonElement schema, string path)
+    private static void ValidateSchemaNode(JsonElement schema, string path, int depth)
     {
+        if (depth > MaxSchemaDepth)
+        {
+            throw new ArgumentException($"Schema at '{path}' is nested too deeply.");
+        }
+        if (schema.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            return;
+        }
         if (schema.ValueKind != JsonValueKind.Object)
         {
             throw new ArgumentException($"Schema node '{path}' must be an object.");
+        }
+        if (schema.TryGetProperty("$ref", out var refValue) &&
+            (refValue.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(refValue.GetString())))
+        {
+            throw new ArgumentException($"Schema $ref at '{path}' must be a non-empty string.");
         }
         if (schema.TryGetProperty("type", out var type) &&
             type.ValueKind != JsonValueKind.String &&
@@ -307,12 +341,43 @@ public static class RuntimeToolArgumentNormalizer
             }
             foreach (var property in properties.EnumerateObject())
             {
-                ValidateSchemaNode(property.Value, path + "." + property.Name);
+                ValidateSchemaNode(property.Value, path + "." + property.Name, depth + 1);
+            }
+        }
+        foreach (var defsKeyword in (ReadOnlySpan<string>)["$defs", "definitions"])
+        {
+            if (!schema.TryGetProperty(defsKeyword, out var defs))
+            {
+                continue;
+            }
+            if (defs.ValueKind != JsonValueKind.Object)
+            {
+                throw new ArgumentException($"Schema {defsKeyword} at '{path}' must be an object.");
+            }
+            foreach (var entry in defs.EnumerateObject())
+            {
+                ValidateSchemaNode(entry.Value, $"{path}.{defsKeyword}.{entry.Name}", depth + 1);
             }
         }
         if (schema.TryGetProperty("items", out var items))
         {
-            ValidateSchemaNode(items, path + "[]");
+            ValidateSchemaNode(items, path + "[]", depth + 1);
+        }
+        foreach (var unionKeyword in (ReadOnlySpan<string>)["anyOf", "oneOf"])
+        {
+            if (!schema.TryGetProperty(unionKeyword, out var branches))
+            {
+                continue;
+            }
+            if (branches.ValueKind != JsonValueKind.Array)
+            {
+                throw new ArgumentException($"Schema {unionKeyword} at '{path}' must be an array.");
+            }
+            var branchIndex = 0;
+            foreach (var branch in branches.EnumerateArray())
+            {
+                ValidateSchemaNode(branch, $"{path}.{unionKeyword}[{branchIndex++}]", depth + 1);
+            }
         }
         if (schema.TryGetProperty("required", out var required) &&
             (required.ValueKind != JsonValueKind.Array ||
@@ -360,8 +425,84 @@ public static class RuntimeToolArgumentNormalizer
         return true;
     }
 
-    private static void ValidateValue(JsonElement schema, JsonElement value, string path)
+    private static JsonElement ValidateAndNormalizeValue(
+        JsonElement rootSchema,
+        JsonElement schema,
+        JsonElement value,
+        string path,
+        RuntimeToolArgumentValidationMode mode,
+        int depth)
     {
+        if (depth > MaxSchemaDepth)
+        {
+            throw Malformed("tool_argument_schema_unsupported", $"Schema evaluation exceeded max depth at '{path}'.");
+        }
+        if (schema.ValueKind == JsonValueKind.True)
+        {
+            return value;
+        }
+        if (schema.ValueKind == JsonValueKind.False)
+        {
+            throw Malformed("tool_argument_schema_rejected", $"Argument '{path}' is forbidden by schema.");
+        }
+        if (schema.TryGetProperty("$ref", out var refElement))
+        {
+            var resolved = ResolveLocalRef(rootSchema, refElement.GetString(), path);
+            return ValidateAndNormalizeValue(rootSchema, resolved, value, path, mode, depth + 1);
+        }
+
+        if (schema.TryGetProperty("anyOf", out var anyOfBranches))
+        {
+            RuntimeToolPreparationException? firstFailure = null;
+            JsonElement? matched = null;
+            foreach (var branch in anyOfBranches.EnumerateArray())
+            {
+                try
+                {
+                    matched = ValidateAndNormalizeValue(rootSchema, branch, value, path, mode, depth + 1);
+                    break;
+                }
+                catch (RuntimeToolPreparationException ex)
+                {
+                    firstFailure ??= ex;
+                }
+            }
+            if (matched is not { } anyOfResult)
+            {
+                throw firstFailure ?? Malformed("tool_argument_union_mismatch", $"Argument '{path}' did not match anyOf schema.");
+            }
+            value = anyOfResult;
+        }
+
+        if (schema.TryGetProperty("oneOf", out var oneOfBranches))
+        {
+            RuntimeToolPreparationException? firstFailure = null;
+            JsonElement? matched = null;
+            var matchCount = 0;
+            foreach (var branch in oneOfBranches.EnumerateArray())
+            {
+                try
+                {
+                    var candidate = ValidateAndNormalizeValue(rootSchema, branch, value, path, mode, depth + 1);
+                    matched ??= candidate;
+                    matchCount++;
+                }
+                catch (RuntimeToolPreparationException ex)
+                {
+                    firstFailure ??= ex;
+                }
+            }
+            if (matchCount == 0)
+            {
+                throw firstFailure ?? Malformed("tool_argument_union_mismatch", $"Argument '{path}' did not match oneOf schema.");
+            }
+            if (matchCount > 1)
+            {
+                throw Malformed("tool_argument_oneof_ambiguous", $"Argument '{path}' matched multiple oneOf branches.");
+            }
+            value = matched!.Value;
+        }
+
         if (schema.TryGetProperty("type", out var typeElement))
         {
             string? type;
@@ -378,6 +519,12 @@ public static class RuntimeToolArgumentNormalizer
             {
                 throw Malformed("tool_argument_schema_unsupported", $"Schema type at '{path}' is not supported.");
             }
+
+            if (mode == RuntimeToolArgumentValidationMode.CoerceSafe)
+            {
+                value = TryCoerceScalar(type, value);
+            }
+
             var valid = type switch
             {
                 "object" => value.ValueKind == JsonValueKind.Object,
@@ -416,27 +563,221 @@ public static class RuntimeToolArgumentNormalizer
                 }
             }
             var allowAdditional = !schema.TryGetProperty("additionalProperties", out var additional) || additional.GetBoolean();
+            var normalizedProperties = mode == RuntimeToolArgumentValidationMode.CoerceSafe
+                ? new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+                : null;
+            var changed = false;
             foreach (var property in value.EnumerateObject())
             {
                 if (propertySchemas.ValueKind == JsonValueKind.Object && propertySchemas.TryGetProperty(property.Name, out var propertySchema))
                 {
-                    ValidateValue(propertySchema, property.Value, path + "." + property.Name);
+                    var normalizedProp = ValidateAndNormalizeValue(
+                        rootSchema,
+                        propertySchema,
+                        property.Value,
+                        path + "." + property.Name,
+                        mode,
+                        depth + 1);
+                    if (normalizedProperties != null)
+                    {
+                        normalizedProperties[property.Name] = normalizedProp;
+                        if (!JsonElement.DeepEquals(normalizedProp, property.Value))
+                        {
+                            changed = true;
+                        }
+                    }
                 }
                 else if (!allowAdditional)
                 {
                     throw Malformed("tool_argument_unknown_property", $"Argument '{path}.{property.Name}' is not allowed.");
                 }
+                else if (normalizedProperties != null)
+                {
+                    normalizedProperties[property.Name] = property.Value;
+                }
+            }
+            if (changed && normalizedProperties != null)
+            {
+                value = BuildObjectElement(normalizedProperties);
             }
         }
         else if (value.ValueKind == JsonValueKind.Array && schema.TryGetProperty("items", out var itemSchema))
         {
             var index = 0;
+            var normalizedItems = mode == RuntimeToolArgumentValidationMode.CoerceSafe
+                ? new List<JsonElement>()
+                : null;
+            var changed = false;
             foreach (var item in value.EnumerateArray())
             {
-                ValidateValue(itemSchema, item, $"{path}[{index++}]");
+                var normalizedItem = ValidateAndNormalizeValue(
+                    rootSchema,
+                    itemSchema,
+                    item,
+                    $"{path}[{index++}]",
+                    mode,
+                    depth + 1);
+                if (normalizedItems != null)
+                {
+                    normalizedItems.Add(normalizedItem);
+                    if (!JsonElement.DeepEquals(normalizedItem, item))
+                    {
+                        changed = true;
+                    }
+                }
+            }
+            if (changed && normalizedItems != null)
+            {
+                value = BuildArrayElement(normalizedItems);
             }
         }
+        return value;
     }
+
+    private static JsonElement ResolveLocalRef(JsonElement rootSchema, string? reference, string path)
+    {
+        if (string.IsNullOrWhiteSpace(reference))
+        {
+            throw Malformed("tool_argument_schema_unsupported", $"Empty $ref at '{path}'.");
+        }
+        string? containerName = null;
+        string? defName = null;
+        if (reference.StartsWith("#/$defs/", StringComparison.Ordinal))
+        {
+            containerName = "$defs";
+            defName = reference["#/$defs/".Length..];
+        }
+        else if (reference.StartsWith("#/definitions/", StringComparison.Ordinal))
+        {
+            containerName = "definitions";
+            defName = reference["#/definitions/".Length..];
+        }
+        if (containerName != null && !string.IsNullOrWhiteSpace(defName) &&
+            rootSchema.TryGetProperty(containerName, out var container) &&
+            container.ValueKind == JsonValueKind.Object &&
+            container.TryGetProperty(defName, out var target))
+        {
+            return target;
+        }
+        throw Malformed("tool_argument_schema_unsupported", $"Unsupported or unresolved $ref '{reference}' at '{path}'.");
+    }
+
+    private static JsonElement TryCoerceScalar(string? targetType, JsonElement value)
+    {
+        switch (targetType)
+        {
+            case "integer":
+                if (value.ValueKind == JsonValueKind.Number)
+                {
+                    if (value.TryGetInt64(out _))
+                    {
+                        return value;
+                    }
+                    if (value.TryGetDecimal(out var dec) &&
+                        dec == decimal.Truncate(dec) &&
+                        dec >= long.MinValue &&
+                        dec <= long.MaxValue)
+                    {
+                        return ParseJsonScalar(((long)dec).ToString(CultureInfo.InvariantCulture));
+                    }
+                    if (value.TryGetDouble(out var dbl) &&
+                        double.IsFinite(dbl) &&
+                        dbl == Math.Truncate(dbl) &&
+                        dbl >= -9223372036854775808.0 &&
+                        dbl < 9223372036854774784.0)
+                    {
+                        return ParseJsonScalar(((long)dbl).ToString(CultureInfo.InvariantCulture));
+                    }
+                }
+                else if (value.ValueKind == JsonValueKind.String)
+                {
+                    var text = value.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(text) &&
+                        long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsedInt))
+                    {
+                        return ParseJsonScalar(parsedInt.ToString(CultureInfo.InvariantCulture));
+                    }
+                }
+                break;
+
+            case "number":
+                if (value.ValueKind == JsonValueKind.String)
+                {
+                    var text = value.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        if (decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedDec))
+                        {
+                            return ParseJsonScalar(parsedDec.ToString(CultureInfo.InvariantCulture));
+                        }
+                        if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedDbl) &&
+                            double.IsFinite(parsedDbl))
+                        {
+                            return ParseJsonScalar(parsedDbl.ToString("G17", CultureInfo.InvariantCulture));
+                        }
+                    }
+                }
+                break;
+
+            case "boolean":
+                if (value.ValueKind == JsonValueKind.String)
+                {
+                    var text = value.GetString()?.Trim();
+                    if (string.Equals(text, "true", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return ParseJsonScalar("true");
+                    }
+                    if (string.Equals(text, "false", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return ParseJsonScalar("false");
+                    }
+                }
+                break;
+        }
+        return value;
+    }
+
+    private static JsonElement ParseJsonScalar(string rawJson)
+    {
+        using var document = JsonDocument.Parse(rawJson);
+        return document.RootElement.Clone();
+    }
+
+    private static JsonElement BuildObjectElement(Dictionary<string, JsonElement> properties)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = false, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+        {
+            writer.WriteStartObject();
+            foreach (var (name, val) in properties.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+            {
+                writer.WritePropertyName(name);
+                val.WriteTo(writer);
+            }
+            writer.WriteEndObject();
+        }
+        using var doc = JsonDocument.Parse(buffer.WrittenMemory);
+        return doc.RootElement.Clone();
+    }
+
+    private static JsonElement BuildArrayElement(List<JsonElement> items)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = false, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+        {
+            writer.WriteStartArray();
+            foreach (var item in items)
+            {
+                item.WriteTo(writer);
+            }
+            writer.WriteEndArray();
+        }
+        using var doc = JsonDocument.Parse(buffer.WrittenMemory);
+        return doc.RootElement.Clone();
+    }
+
+    internal static string ComputeCanonicalDigest(JsonElement value)
+        => Convert.ToHexString(SHA256.HashData(Canonicalize(value))).ToLowerInvariant();
 
     private static byte[] Canonicalize(JsonElement value)
     {
@@ -624,6 +965,7 @@ public sealed class RuntimeToolExecutionPipeline : IRuntimeToolExecutionPipeline
     private readonly IRuntimeSandboxRouter _sandboxes;
     private readonly TimeProvider _timeProvider;
     private readonly Func<string> _nonceFactory;
+    private readonly RuntimeToolArgumentValidationMode _argumentValidationMode;
 
     public RuntimeToolExecutionPipeline(
         IRuntimeToolRegistry registry,
@@ -631,14 +973,36 @@ public sealed class RuntimeToolExecutionPipeline : IRuntimeToolExecutionPipeline
         IRuntimeSandboxRouter? sandboxes = null,
         TimeProvider? timeProvider = null,
         Func<string>? nonceFactory = null)
+        : this(
+            registry,
+            policy,
+            sandboxes,
+            timeProvider,
+            nonceFactory,
+            RuntimeToolArgumentValidationMode.Strict)
+    {
+    }
+
+    public RuntimeToolExecutionPipeline(
+        IRuntimeToolRegistry registry,
+        IRuntimeToolPolicyEvaluator policy,
+        IRuntimeSandboxRouter? sandboxes,
+        TimeProvider? timeProvider,
+        Func<string>? nonceFactory,
+        RuntimeToolArgumentValidationMode argumentValidationMode)
     {
         ArgumentNullException.ThrowIfNull(registry);
+        if (!Enum.IsDefined(argumentValidationMode))
+        {
+            throw new ArgumentOutOfRangeException(nameof(argumentValidationMode));
+        }
         _router = new RuntimeToolRouter(registry);
         _policy = policy ?? throw new ArgumentNullException(nameof(policy));
         _sandboxes = sandboxes ?? new RuntimeSandboxRouter([]);
         _timeProvider = timeProvider ?? TimeProvider.System;
         _nonceFactory = nonceFactory ?? (static () =>
             Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant());
+        _argumentValidationMode = argumentValidationMode;
         Descriptors = registry.Descriptors;
     }
 
@@ -660,7 +1024,8 @@ public sealed class RuntimeToolExecutionPipeline : IRuntimeToolExecutionPipeline
         {
             normalized = RuntimeToolArgumentNormalizer.NormalizeAndValidate(
                 tool.Definition.Descriptor.InputSchema,
-                call.Arguments);
+                call.Arguments,
+                _argumentValidationMode);
         }
         catch (RuntimeToolPreparationException ex)
         {
@@ -810,7 +1175,7 @@ public sealed class RuntimeToolExecutionPipeline : IRuntimeToolExecutionPipeline
 
     private static RuntimeToolResult BoundResult(RuntimeToolResult result, int maxOutputBytes)
     {
-        var text = BoundUtf8(result.Text, maxOutputBytes, out var textTruncated);
+        var text = BoundResultText(result.Text, maxOutputBytes, out var textTruncated);
         var details = result.Details ?? new RuntimeToolResultDetails(
             result.Success ? RuntimeToolOutcome.Succeeded : RuntimeToolOutcome.Failed);
         var stdout = BoundUtf8(details.StandardOutput, maxOutputBytes, out var stdoutTruncated);
@@ -827,6 +1192,65 @@ public sealed class RuntimeToolExecutionPipeline : IRuntimeToolExecutionPipeline
         };
     }
 
+    private static string? BoundResultText(string? value, int maxBytes, out bool truncated)
+    {
+        truncated = false;
+        if (value == null)
+        {
+            return null;
+        }
+        var originalBytes = Encoding.UTF8.GetByteCount(value);
+        if (originalBytes <= maxBytes)
+        {
+            return value;
+        }
+        truncated = true;
+        if (maxBytes < 256)
+        {
+            return BoundUtf8Prefix(value, maxBytes);
+        }
+
+        var notice = $"\n... [output truncated: original {originalBytes} bytes, limit {maxBytes} bytes; narrow your query or paginate] ...\n";
+        var noticeBytes = Encoding.UTF8.GetByteCount(notice);
+        if (noticeBytes + 64 > maxBytes)
+        {
+            return BoundUtf8Prefix(value, maxBytes);
+        }
+
+        var contentBudget = maxBytes - noticeBytes;
+        var headBudget = (contentBudget * 3) / 4;
+        var tailBudget = contentBudget - headBudget;
+
+        var headChars = 0;
+        var headBytes = 0;
+        foreach (var rune in value.EnumerateRunes())
+        {
+            var runeBytes = rune.Utf8SequenceLength;
+            if (headBytes + runeBytes > headBudget)
+            {
+                break;
+            }
+            headBytes += runeBytes;
+            headChars += rune.Utf16SequenceLength;
+        }
+
+        var tailStart = value.Length;
+        var tailBytes = 0;
+        while (tailStart > headChars)
+        {
+            Rune.DecodeLastFromUtf16(value.AsSpan(headChars, tailStart - headChars), out var rune, out var charsConsumed);
+            var runeBytes = rune.Utf8SequenceLength;
+            if (tailBytes + runeBytes > tailBudget)
+            {
+                break;
+            }
+            tailBytes += runeBytes;
+            tailStart -= charsConsumed;
+        }
+
+        return string.Concat(value.AsSpan(0, headChars), notice, value.AsSpan(tailStart));
+    }
+
     private static string? BoundUtf8(string? value, int maxBytes, out bool truncated)
     {
         truncated = false;
@@ -835,6 +1259,11 @@ public sealed class RuntimeToolExecutionPipeline : IRuntimeToolExecutionPipeline
             return value;
         }
         truncated = true;
+        return BoundUtf8Prefix(value, maxBytes);
+    }
+
+    private static string BoundUtf8Prefix(string value, int maxBytes)
+    {
         var chars = 0;
         var bytes = 0;
         foreach (var rune in value.EnumerateRunes())

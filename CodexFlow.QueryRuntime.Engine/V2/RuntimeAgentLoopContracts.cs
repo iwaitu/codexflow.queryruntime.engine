@@ -86,6 +86,12 @@ public sealed record RuntimeAgentLoopRequest(
     public RuntimeRetryPolicy? ModelRetryPolicy { get; init; }
 
     /// <summary>
+    /// Opt-in bounded guard against repeating the same tool call with identical
+    /// canonical arguments within a Turn.
+    /// </summary>
+    public RuntimeDuplicateToolCallPolicy? DuplicateToolCallPolicy { get; init; }
+
+    /// <summary>
     /// Opt-in bounded repair of a malformed tool-call response. Null keeps the
     /// legacy behavior where <c>malformed_tool_call</c> and
     /// <c>invalid_tool_call_identity</c> end the Turn; setting it switches the
@@ -183,6 +189,12 @@ public sealed record RuntimeRetryPolicy
     public Func<double>? RandomSource { get; init; }
 
     /// <summary>
+    /// Opt-in: retry when a model Step finishes cleanly with neither text nor tool calls
+    /// (<c>empty_model_response</c>), consuming from <see cref="RuntimeBudgetSnapshot.MaxModelRetries"/>.
+    /// </summary>
+    public bool RetryEmptyResponse { get; init; }
+
+    /// <summary>
     /// Delay before the retry that follows failed attempt <paramref name="failedAttempt"/> (1-based):
     /// <c>min(BaseDelay * 2^(n-1), MaxDelay)</c> with jitter, raised to Retry-After when respected.
     /// </summary>
@@ -213,6 +225,30 @@ public sealed record RuntimeRetryPolicy
         if (!(JitterRatio >= 0 && JitterRatio <= 1))
         {
             throw new ArgumentOutOfRangeException(nameof(JitterRatio), "JitterRatio must be in [0, 1].");
+        }
+    }
+}
+
+/// <summary>
+/// Bounded loop guard for repeated identical tool invocations within a Turn.
+/// </summary>
+public sealed record RuntimeDuplicateToolCallPolicy
+{
+    /// <summary>Invocation ordinal (1-based) at or above which a warning note is appended to successful results.</summary>
+    public int WarnAfterCount { get; init; } = 2;
+
+    /// <summary>Invocation ordinal (1-based) at or above which execution is blocked and a loop-guard observation is returned.</summary>
+    public int BlockAfterCount { get; init; } = 3;
+
+    internal void Validate()
+    {
+        if (WarnAfterCount < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(WarnAfterCount), "WarnAfterCount must be at least 1.");
+        }
+        if (BlockAfterCount < WarnAfterCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(BlockAfterCount), "BlockAfterCount must be at least WarnAfterCount.");
         }
     }
 }

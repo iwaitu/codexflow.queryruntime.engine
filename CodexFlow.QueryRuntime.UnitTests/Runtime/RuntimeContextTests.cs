@@ -406,4 +406,128 @@ public sealed class RuntimeContextTests
             return ValueTask.CompletedTask;
         }
     }
+
+    [Fact]
+    public void ContextPrepare_FallbackSelectPreservesSystemLatestUserAndMultiToolPairIntegrity()
+    {
+        // Tight budget forces Select() fallback because the tail alone is larger than messageBudget.
+        var options = new RuntimeContextOptions
+        {
+            MaxContextTokens = 260,
+            MaxItemTokens = 160,
+            MaxToolResultTokens = 160,
+            LargeToolResultTokens = 160,
+            SummaryTokens = 120,
+            RecentTrajectoryMessages = 4
+        };
+        var call1 = Call("c1", "read_file");
+        var call2 = Call("c2", "search");
+        var history = RuntimeHistory.Create(
+        [
+            new RuntimeMessage(RuntimeMessageRole.System, [new RuntimeTextItem("system constraint " + new string('s', 200))]),
+            new RuntimeMessage(RuntimeMessageRole.Assistant, [new RuntimeToolCallItem(call1), new RuntimeToolCallItem(call2)]),
+            new RuntimeMessage(RuntimeMessageRole.Tool, [new RuntimeToolResultItem(new RuntimeToolResult(call1.InvocationId, "r1 " + new string('a', 260), true))]),
+            new RuntimeMessage(RuntimeMessageRole.Tool, [new RuntimeToolResultItem(new RuntimeToolResult(call2.InvocationId, "r2 " + new string('b', 260), true))]),
+            new RuntimeMessage(RuntimeMessageRole.User, [new RuntimeTextItem("latest user prompt " + new string('u', 200))])
+        ], 0, options);
+
+        var prepared = new RuntimeContextManager(options).Prepare(history.Snapshot(), "finish", null);
+
+        Assert.True(prepared.Compacted);
+        Assert.True(prepared.EstimatedTokens <= options.MaxContextTokens);
+        Assert.Contains(prepared.Messages, m => m.Role == RuntimeMessageRole.System &&
+            m.Items.OfType<RuntimeTextItem>().Any(t => t.Text.StartsWith("system constraint", StringComparison.Ordinal)));
+        Assert.Contains(prepared.Messages, m => m.Role == RuntimeMessageRole.User &&
+            m.Items.OfType<RuntimeTextItem>().Any(t => t.Text.StartsWith("latest user prompt", StringComparison.Ordinal)));
+
+        var visibleCalls = prepared.Messages.SelectMany(m => m.Items).OfType<RuntimeToolCallItem>()
+            .Select(c => c.Call.InvocationId.Value).ToHashSet();
+        var visibleResults = prepared.Messages.SelectMany(m => m.Items).OfType<RuntimeToolResultItem>()
+            .Select(r => r.Result.InvocationId.Value).ToHashSet();
+        Assert.True(visibleCalls.SetEquals(visibleResults));
+    }
+
+    [Fact]
+    public async Task AgentLoop_UnfittableMandatoryContextReportsContextOverflowErrorCategory()
+    {
+        var options = new RuntimeContextOptions
+        {
+            MaxContextTokens = 64,
+            MaxItemTokens = 64,
+            MaxToolResultTokens = 32,
+            LargeToolResultTokens = 32,
+            SummaryTokens = 16,
+            RecentTrajectoryMessages = 2
+        };
+        var request = new RuntimeAgentLoopRequest(
+            new RuntimeSessionId("s-overflow"),
+            new RuntimeTurnId("t-overflow"),
+            "check",
+            [new RuntimeMessage(RuntimeMessageRole.User, [new RuntimeTextItem(new string('x', 500))])],
+            [],
+            new RuntimeModelParameters(),
+            new RuntimePolicySnapshot("v1", "test"),
+            new RuntimeEnvironmentSnapshot("local", "ws", "h"),
+            new RuntimeBudgetSnapshot(1, 0))
+        {
+            ContextManager = new RuntimeContextManager(options)
+        };
+
+        var result = await new RuntimeAgentLoop(new CapturingModel()).RunAsync(
+            request,
+            ct: TestContext.Current.CancellationToken);
+
+        Assert.Equal(RuntimeTurnStatus.Failed, result.Status);
+        Assert.Equal(RuntimeErrorCategory.ContextOverflow, result.Error!.Category);
+        Assert.Equal("context_budget_exceeded", result.Error.Code);
+    }
+
+    [Fact]
+    public void ContextPrepare_SummaryPreservesLongChineseTailPathAndTruncatedMarker()
+    {
+        var options = new RuntimeContextOptions
+        {
+            MaxContextTokens = 2_000,
+            MaxItemTokens = 400,
+            MaxToolResultTokens = 200,
+            LargeToolResultTokens = 200,
+            SummaryTokens = 400
+        };
+        var history = RuntimeHistory.Create(
+            [new RuntimeMessage(RuntimeMessageRole.User, [new RuntimeTextItem("read files")])],
+            0,
+            options);
+        for (var step = 0; step < 30; step++)
+        {
+            var call = new RuntimeToolCall(
+                new RuntimeInvocationId($"call-{step}"),
+                "read_document_range",
+                JsonSerializer.SerializeToElement(new
+                {
+                    path = $"materials/sub/very/long/directory/贵港市动态维护方案第{step:00}章专家论证意见.pdf",
+                    startChar = step * 1000
+                }));
+            history.AppendBatch(
+            [
+                new RuntimeMessage(RuntimeMessageRole.Assistant, [new RuntimeToolCallItem(call)]),
+                new RuntimeMessage(RuntimeMessageRole.Tool,
+                    [new RuntimeToolResultItem(new RuntimeToolResult(
+                        call.InvocationId,
+                        $"body-{step} " + new string('r', 240),
+                        true,
+                        Details: new RuntimeToolResultDetails(RuntimeToolOutcome.Succeeded, Truncated: true)))])
+            ]);
+        }
+
+        var prepared = new RuntimeContextManager(options).Prepare(history.Snapshot(), "read files", null);
+        var summary = prepared.Messages
+            .SelectMany(m => m.Items)
+            .OfType<RuntimeTextItem>()
+            .Single(t => t.Text.StartsWith("[C5 deterministic local summary", StringComparison.Ordinal))
+            .Text;
+
+        Assert.Contains("[truncated]", summary, StringComparison.Ordinal);
+        Assert.Contains("专家论证意见.pdf", summary, StringComparison.Ordinal);
+        Assert.Contains("\"startChar\":", summary, StringComparison.Ordinal);
+    }
 }

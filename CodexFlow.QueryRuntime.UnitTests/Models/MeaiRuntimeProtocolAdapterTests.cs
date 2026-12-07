@@ -340,6 +340,62 @@ public sealed class MeaiRuntimeProtocolAdapterTests
             static item => Assert.IsType<RuntimeModelCompletedEvent>(item));
     }
 
+    [Fact]
+    public void FailedToolResultWithNullText_SerializesStructuredErrorForModel()
+    {
+        var messages = new[]
+        {
+            new RuntimeMessage(
+                RuntimeMessageRole.Tool,
+                [
+                    new RuntimeToolResultItem(new RuntimeToolResult(
+                        new RuntimeInvocationId("call-err"),
+                        null,
+                        Success: false,
+                        Error: new RuntimeError(
+                            RuntimeErrorCategory.MalformedToolArguments,
+                            "tool_argument_type_mismatch",
+                            "Argument '$.limit' must be integer."),
+                        Details: new RuntimeToolResultDetails(RuntimeToolOutcome.Denied)))
+                ])
+        };
+
+        var meai = MeaiRuntimeProtocolAdapter.ToMeaiMessages(messages);
+
+        var resultContent = Assert.IsType<FunctionResultContent>(Assert.Single(meai[0].Contents));
+        var payloadText = Assert.IsType<string>(resultContent.Result);
+        using var doc = JsonDocument.Parse(payloadText);
+        Assert.False(doc.RootElement.GetProperty("ok").GetBoolean());
+        var err = doc.RootElement.GetProperty("error");
+        Assert.Equal("MalformedToolArguments", err.GetProperty("category").GetString());
+        Assert.Equal("tool_argument_type_mismatch", err.GetProperty("code").GetString());
+        Assert.Equal("Argument '$.limit' must be integer.", err.GetProperty("message").GetString());
+        Assert.Equal("Denied", doc.RootElement.GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public void ArtifactItem_DegradesToReadableTextWithoutThrowing()
+    {
+        var messages = new[]
+        {
+            new RuntimeMessage(
+                RuntimeMessageRole.Tool,
+                [
+                    new RuntimeArtifactItem(new RuntimeArtifactReference(
+                        "runtime-history://sha256/abc",
+                        "text/plain",
+                        "abc"))
+                ])
+        };
+
+        var meai = MeaiRuntimeProtocolAdapter.ToMeaiMessages(messages);
+
+        var text = Assert.IsType<TextContent>(Assert.Single(meai[0].Contents));
+        Assert.Contains("runtime-history://sha256/abc", text.Text, StringComparison.Ordinal);
+        Assert.Contains("text/plain", text.Text, StringComparison.Ordinal);
+        Assert.Contains("sha256:abc", text.Text, StringComparison.Ordinal);
+    }
+
     private sealed record UnsupportedArgument(string Value);
 
     private sealed class FakeChatClient(
