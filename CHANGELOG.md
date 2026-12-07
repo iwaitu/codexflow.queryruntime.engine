@@ -5,6 +5,16 @@ All notable changes to the `CodexFlow.QueryRuntime.Engine` and
 [Semantic Versioning](https://semver.org/); prerelease builds use
 `-preview.N`.
 
+## [0.27.0]
+
+- **Model-visible tool errors & safe artifact fallback**: `MeaiRuntimeProtocolAdapter` now renders failed `RuntimeToolResult` observations with `Text == null` as compact structured JSON (`{"ok":false,"error":{"category","code","message"},"outcome"}`) instead of passing `null`, and degrades `RuntimeArtifactItem` entries to readable `[artifact: ...]` text instead of throwing.
+- **Session-scoped `Serial` tool locks**: `RuntimeAgentLoop` now keys `RuntimeToolConcurrency.Serial` locks by `SessionId` and tool name, eliminating cross-session blocking and nested sub-agent deadlocks while preserving cross-session `ExclusiveWorkspace` isolation.
+- **Head+tail tool output truncation**: `RuntimeToolExecutionPipeline.BoundResult` now preserves ~75% head and ~25% tail across UTF-8 `Rune` boundaries with an explicit truncation notice when `MaxOutputBytes >= 256`.
+- **Fallback compaction & summary hardening**: `RuntimeContextManager.Select()` protects mandatory `System` and latest `User` messages from summary-reserve eviction, closes over multi-tool call/result pairs atomically with post-selection integrity verification, maps unshrinkable budget failures to `RuntimeErrorCategory.ContextOverflow`, preserves distinguishing filename tails/arguments in compaction summaries (up to 64 tokens), and marks `[truncated]` tool results.
+- **Reactive compaction on provider `ContextOverflow`**: Added `RuntimeContextOptions.MaxReactiveCompactionsPerStep` (default `1`) so `RuntimeAgentLoop` can re-compact to a tighter budget and retry within the same Step when `TruncationPolicy == Allow` and `MaxModelRetries` permits, preserving strict audit replay invariants.
+- **Schema alignment & safe argument coercion**: `RuntimeToolArgumentNormalizer` now supports `$defs`, `definitions`, local `$ref`, `anyOf`, and `oneOf`, plus opt-in `RuntimeToolArgumentValidationMode.CoerceSafe` on `NormalizeAndValidate` and `RuntimeToolExecutionPipeline`.
+- **Resilience & loop guard**: Added opt-in `RuntimeRetryPolicy.RetryEmptyResponse` (`empty_model_response` bounded retry) and `RuntimeDuplicateToolCallPolicy` (`WarnAfterCount` / `BlockAfterCount`, restored across `ResumeAsync` and verified by strict replay).
+
 ## [0.26.6]
 
 - Update VllmChatClient to **2.0.42** so Gemini native streams deliver all tool calls and text before
