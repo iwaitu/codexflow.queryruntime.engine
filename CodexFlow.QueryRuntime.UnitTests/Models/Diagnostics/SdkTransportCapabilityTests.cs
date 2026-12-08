@@ -160,6 +160,14 @@ public sealed class SdkTransportCapabilityTests
         {
             Assert.NotEqual("json_object", semantic.ResponseFormat.Value);
         }
+        else if (mode == QreModelApiMode.Responses)
+        {
+            Assert.Equal("json_object", semantic.ResponseFormat.Value);
+            Assert.Equal("text.format", semantic.ResponseFormat.SourcePath);
+            using var body = JsonDocument.Parse(send.Body);
+            Assert.False(body.RootElement.TryGetProperty("response_format", out _));
+            Assert.Equal("json_object", body.RootElement.GetProperty("text").GetProperty("format").GetProperty("type").GetString());
+        }
         else
         {
             Assert.Equal("json_object", semantic.ResponseFormat.Value);
