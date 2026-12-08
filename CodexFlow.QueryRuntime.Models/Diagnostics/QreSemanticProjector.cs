@@ -415,14 +415,11 @@ internal static class QreSemanticProjector
             }
             : AbsentChoice();
 
-        var format = ResponseFormat(root, "response_format", alternatives: ["structured_outputs"]);
-        if (format.State == QreDiagnosticFieldStates.Absent &&
-            root.TryGetProperty("text", out var text) &&
-            text.ValueKind == JsonValueKind.Object &&
-            text.TryGetProperty("format", out var textFormat))
-        {
-            format = ResponseFormat(text, "format", []) with { SourcePath = "text.format" };
-        }
+        var format = root.TryGetProperty("text", out var text) &&
+                     text.ValueKind == JsonValueKind.Object &&
+                     text.TryGetProperty("format", out _)
+            ? ResponseFormat(text, "format", []) with { SourcePath = "text.format" }
+            : ResponseFormat(root, "response_format", alternatives: ["structured_outputs"]);
 
         return new QreSemanticRequest
         {

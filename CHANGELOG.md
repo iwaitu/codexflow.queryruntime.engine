@@ -5,6 +5,11 @@ All notable changes to the `CodexFlow.QueryRuntime.Engine` and
 [Semantic Versioning](https://semver.org/); prerelease builds use
 `-preview.N`.
 
+## [0.27.1]
+
+- Consume VllmChatClient **2.0.43** and pin it as the verified SDK version. All `Responses` API providers (including Qwen / DashScope gateways, Claude, GLM, Kimi, etc.) now emit standard OpenAI Responses `text.format` instead of top-level `response_format`, preventing HTTP 400 rejections on strict Responses API endpoints.
+- `QreSemanticProjector.Responses(...)` now prioritizes `text.format` (`SourcePath = "text.format"`) when present and falls back to `response_format` only when absent.
+
 ## [0.27.0]
 
 - **Model-visible tool errors & safe artifact fallback**: `MeaiRuntimeProtocolAdapter` now renders failed `RuntimeToolResult` observations with `Text == null` as compact structured JSON (`{"ok":false,"error":{"category","code","message"},"outcome"}`) instead of passing `null`, and degrades `RuntimeArtifactItem` entries to readable `[artifact: ...]` text instead of throwing.
