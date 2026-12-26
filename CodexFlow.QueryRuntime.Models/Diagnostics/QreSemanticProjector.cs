@@ -26,7 +26,8 @@ internal static class QreSemanticProjector
     {
         "model", "input", "tools", "tool_choice", "temperature", "max_output_tokens", "response_format", "text",
         "stream", "stream_options", "structured_outputs", "reasoning", "include_reasoning", "enable_reasoning",
-        "stream_reasoning", "top_p", "parallel_tool_calls"
+        "stream_reasoning", "enable_thinking", "preserve_thinking", "chat_template_kwargs", "top_p",
+        "parallel_tool_calls"
     };
 
     private static readonly HashSet<string> AnthropicFields = new(StringComparer.Ordinal)

@@ -70,7 +70,7 @@ public sealed record QreTransportCapability
 /// </summary>
 public static class QreTransportCapabilityMatrix
 {
-    public const string VerifiedSdkVersion = "2.0.43";
+    public const string VerifiedSdkVersion = "2.0.44";
 
     public const string SharedHostHttpClientScenario = QreCapabilityStatus.Unsupported;
 
@@ -162,7 +162,6 @@ public static class QreTransportCapabilityMatrix
                         }
                         break;
                     case QreApiModeNames.Responses:
-                        transforms.Add(StructuredOutputsExtraBody);
                         if (provider == "deepseek")
                         {
                             limitations.Add(ResponseFormatDropped);

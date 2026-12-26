@@ -166,6 +166,8 @@ public sealed class SdkTransportCapabilityTests
             Assert.Equal("text.format", semantic.ResponseFormat.SourcePath);
             using var body = JsonDocument.Parse(send.Body);
             Assert.False(body.RootElement.TryGetProperty("response_format", out _));
+            Assert.False(body.RootElement.TryGetProperty("structured_outputs", out _));
+            Assert.DoesNotContain(QreTransportCapabilityMatrix.StructuredOutputsExtraBody, cell.RegisteredTransforms);
             Assert.Equal("json_object", body.RootElement.GetProperty("text").GetProperty("format").GetProperty("type").GetString());
         }
         else
@@ -290,6 +292,74 @@ public sealed class SdkTransportCapabilityTests
 
         Assert.Contains("\"name\":\"qre_read_file\"", body, StringComparison.Ordinal);
         Assert.Contains("\"function\":{\"name\":\"QRE_READ_FILE\"}", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ResponsesStreaming_Qwen4HandlesReasoningTextDeltaW3cSseAndIncomplete()
+    {
+        const string sse =
+            "id: 1\n" +
+            "retry: 1000\n" +
+            "event: response.reasoning_text.delta\n" +
+            "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"thinking step\"}\n\n" +
+            "id: 2\n" +
+            "event: response.output_text.delta\n" +
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial answer\"}\n\n" +
+            "id: 3\n" +
+            "event: response.incomplete\n" +
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_qwen4\",\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"output_tokens\":25,\"total_tokens\":35}}}\n\n";
+
+        var transport = new DelegateHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+        }));
+        using var client = QreModelProviderSelector.CreateDefault().CreateClient(new QreModelClientDescriptor
+        {
+            ApiUrl = new Uri("http://offline.test/v1"),
+            ApiKey = "probe-key",
+            Model = "qwen4-35b-a3b",
+            ApiMode = QreModelApiMode.Responses,
+            HttpClient = new HttpClient(transport)
+        });
+
+        var reasoning = new StringBuilder();
+        var text = new StringBuilder();
+        var finishReasons = new List<ChatFinishReason>();
+        UsageDetails? usage = null;
+        await foreach (var update in client.GetStreamingResponseAsync(
+                           [new ChatMessage(ChatRole.User, "hi")],
+                           cancellationToken: TestContext.Current.CancellationToken))
+        {
+            if (update is ReasoningChatResponseUpdate reasoningUpdate && reasoningUpdate.Thinking)
+            {
+                reasoning.Append(reasoningUpdate.Text);
+            }
+            else
+            {
+                foreach (var content in update.Contents)
+                {
+                    if (content is TextContent tc)
+                    {
+                        text.Append(tc.Text);
+                    }
+                }
+            }
+            if (update is UsageChatResponseUpdate usageUpdate && usageUpdate.Usage is not null)
+            {
+                usage = usageUpdate.Usage;
+            }
+            if (update.FinishReason is { } reason)
+            {
+                finishReasons.Add(reason);
+            }
+        }
+
+        Assert.Equal("thinking step", reasoning.ToString());
+        Assert.Equal("partial answer", text.ToString());
+        Assert.Equal(ChatFinishReason.Length, Assert.Single(finishReasons));
+        Assert.NotNull(usage);
+        Assert.Equal(10, usage!.InputTokenCount);
+        Assert.Equal(25, usage.OutputTokenCount);
     }
 
     private static QreModelApiMode ToMode(string apiMode) => apiMode switch
