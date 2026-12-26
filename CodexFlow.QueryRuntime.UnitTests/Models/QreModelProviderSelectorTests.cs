@@ -24,6 +24,8 @@ public sealed class QreModelProviderSelectorTests
     [InlineData("provider/glm-4.6", "glm")]
     [InlineData("qwen3-next-80b", "qwen")]
     [InlineData("provider/qwen3", "qwen")]
+    [InlineData("qwen4-35b-a3b", "qwen")]
+    [InlineData("provider/qwen4-35b-a3b", "qwen")]
     [InlineData("deepseek-v3", "deepseek")]
     public void Select_ResolvesExpectedProvider(string model, string expectedProviderId)
     {
