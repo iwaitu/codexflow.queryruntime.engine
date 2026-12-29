@@ -5,6 +5,10 @@ All notable changes to the `CodexFlow.QueryRuntime.Engine` and
 [Semantic Versioning](https://semver.org/); prerelease builds use
 `-preview.N`.
 
+## [0.27.3]
+
+- Upgrade the verified SDK to VllmChatClient **2.0.45**. Chat Completions now streams text following a citation while retrieval tools remain available. Add coverage for citations split across provider frames.
+
 ## [0.27.2]
 
 - Consume VllmChatClient **2.0.44** and pin it as the verified SDK version. Adds Qwen4 (`qwen4*`) support on `VllmQwen3NextChatClient`, improves Bailian/vLLM Responses API streaming (`response.reasoning_text.delta` and non-streaming `reasoning_text` content parts, W3C SSE metadata lines `id:`/`retry:`/`event:`, `response.incomplete`/`response.failed` handling), forwards `enable_thinking`/`preserve_thinking`/`chat_template_kwargs`/`reasoning.effort`, and omits `structured_outputs` when `text.format` is set (preventing HTTP 400 conflicts on vLLM Responses endpoints).

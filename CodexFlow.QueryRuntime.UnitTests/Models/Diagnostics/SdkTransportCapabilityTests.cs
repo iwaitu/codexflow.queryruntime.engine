@@ -4,6 +4,7 @@ using System.Text.Json;
 using CodexFlow.QueryRuntime.Cli.Diagnostics;
 using CodexFlow.QueryRuntime.Models;
 using CodexFlow.QueryRuntime.Models.Diagnostics;
+using CodexFlow.QueryRuntime.Protocol;
 using Microsoft.Extensions.AI;
 using Xunit;
 
@@ -260,6 +261,36 @@ public sealed class SdkTransportCapabilityTests
         Assert.Equal("qre_read_file", call.Name);
         Assert.Equal("call-fixed-1", call.CallId);
         Assert.Equal(ChatFinishReason.ToolCalls, Assert.Single(finish));
+    }
+
+    [Fact]
+    public async Task ChatCompletions_WithTools_PreservesTextDeltasAfterSplitCitation()
+    {
+        const string sse = """
+            data: {"choices":[{"index":0,"delta":{"content":"See ["}}]}
+
+            data: {"choices":[{"index":0,"delta":{"content":"1]."}}]}
+
+            data: {"choices":[{"index":0,"delta":{"content":" Next paragraph."}}]}
+
+            data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+            data: [DONE]
+            """;
+        using var transport = new DelegateHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+        }));
+        using var client = DiagnosticsTestSupport.CreateModelClient(null, transport, model: "qwen4-35b-a3b");
+        var request = DiagnosticsTestSupport.Request(
+            tools: [DiagnosticsTestSupport.Tool("search")],
+            parameters: new RuntimeModelParameters(Model: "qwen4-35b-a3b"));
+        var events = await DiagnosticsTestSupport.DrainAsync(
+            client.StreamAsync(request, TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+        var deltas = events.OfType<RuntimeTextDeltaEvent>().Select(e => e.Text).ToArray();
+        Assert.Equal("See [1]. Next paragraph.", string.Concat(deltas));
+        Assert.Equal(" Next paragraph.", deltas[^1]);
+        Assert.Empty(events.OfType<RuntimeToolCallEvent>());
     }
 
     [Fact]
