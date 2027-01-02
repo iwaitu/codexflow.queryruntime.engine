@@ -227,12 +227,19 @@ public sealed class QreDiagnosticsAnalysisTests : IDisposable
     [Fact]
     public async Task KnownSdkLimitations_RemainUnexpectedChangesWithTags()
     {
-        var parameters = new RuntimeModelParameters(Model: "gemini-3-pro", MaxOutputTokens: 64, RequireJsonObject: true);
-        var (_, gemini) = await AnalyzeDirectAsync(Request(parameters: parameters), model: "gemini-3-pro");
-        var maxTokens = Assert.Single(gemini.Findings, static f => f.FieldPath == "maxOutputTokens" && f.SourceStage == QreDiagnosticsAnalyzer.AdapterStage);
-        Assert.Equal(QreFindingClass.UnexpectedChange, maxTokens.Classification);
-        Assert.Contains("known_sdk_limitation", maxTokens.Tags);
+        var geminiParameters = new RuntimeModelParameters(Model: "gemini-3-pro", MaxOutputTokens: 64, RequireJsonObject: true);
+        var (_, gemini) = await AnalyzeDirectAsync(Request(parameters: geminiParameters), model: "gemini-3-pro");
+        Assert.DoesNotContain(gemini.Findings, static f => f.FieldPath is "maxOutputTokens" or "responseFormat" && f.Classification == QreFindingClass.UnexpectedChange);
+        var geminiToolChoice = Assert.Single(gemini.Findings, static f => f.FieldPath == "toolChoice" && f.SourceStage == QreDiagnosticsAnalyzer.AdapterStage);
+        Assert.Equal(QreFindingClass.UnexpectedChange, geminiToolChoice.Classification);
+        Assert.Contains("known_sdk_limitation", geminiToolChoice.Tags);
         Assert.Equal("adapter_prepared->http_prepared", gemini.FirstUnexpectedBoundary);
+
+        var deepseekParameters = new RuntimeModelParameters(Model: "deepseek-v3", RequireJsonObject: true);
+        var (_, deepseek) = await AnalyzeDirectAsync(Request(parameters: deepseekParameters), model: "deepseek-v3");
+        var responseFormat = Assert.Single(deepseek.Findings, static f => f.FieldPath == "responseFormat" && f.SourceStage == QreDiagnosticsAnalyzer.AdapterStage);
+        Assert.Equal(QreFindingClass.NotComparable, responseFormat.Classification);
+        Assert.Contains("known_sdk_limitation", responseFormat.Tags);
 
         using var nativeSchema = JsonDocument.Parse("""{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}""");
         var withSystem = Request(parameters: new RuntimeModelParameters(Model: ChatModel)

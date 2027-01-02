@@ -294,6 +294,95 @@ public sealed class SdkTransportCapabilityTests
     }
 
     [Fact]
+    public async Task GeminiGoogleOpenAiCompat_NonStreaming_SendsStandardFieldsAndReasoningEffort()
+    {
+        Uri? capturedUri = null;
+        string? capturedBody = null;
+        var transport = new DelegateHandler(async (request, ct) =>
+        {
+            capturedUri = request.RequestUri;
+            capturedBody = await request.Content!.ReadAsStringAsync(ct);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    """{"id":"chatcmpl-g","object":"chat.completion","created":1,"model":"gemini-4-helium","choices":[{"index":0,"message":{"role":"assistant","content":"{\"ok\":true}"},"finish_reason":"stop"}]}""",
+                    Encoding.UTF8,
+                    "application/json")
+            };
+        });
+        var chatClient = QreModelProviderSelector.CreateDefault().CreateClient(new QreModelClientDescriptor
+        {
+            ApiUrl = new Uri("https://generativelanguage.googleapis.com/v1beta/openai"),
+            ApiKey = "probe-key",
+            Model = "gemini-4-helium",
+            ApiMode = QreModelApiMode.ChatCompletions,
+            HttpClient = new HttpClient(transport)
+        });
+        using var client = new MeaiRuntimeModelClient(
+            chatClient,
+            _ => new VllmChatOptions { ThinkingEnabled = false, MaxOutputTokens = 128 },
+            new MeaiRuntimeModelClientOptions { StreamingMode = MeaiStreamingMode.NonStreaming });
+        var request = DiagnosticsTestSupport.Request(
+            parameters: new RuntimeModelParameters(Model: "gemini-4-helium", MaxOutputTokens: 128)
+            {
+                ResponseFormat = RuntimeResponseFormat.JsonObject()
+            });
+
+        var events = await DiagnosticsTestSupport.DrainAsync(
+            client.StreamAsync(request, TestContext.Current.CancellationToken), TestContext.Current.CancellationToken);
+
+        Assert.Equal("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", capturedUri?.ToString());
+        Assert.NotNull(capturedBody);
+        using var doc = JsonDocument.Parse(capturedBody!);
+        var root = doc.RootElement;
+        Assert.Equal("json_object", root.GetProperty("response_format").GetProperty("type").GetString());
+        Assert.Equal(128, root.GetProperty("max_tokens").GetInt32());
+        Assert.Equal("low", root.GetProperty("reasoning_effort").GetString());
+        Assert.False(root.TryGetProperty("format", out _));
+        Assert.False(root.TryGetProperty("options", out _));
+        Assert.Equal("{\"ok\":true}", string.Concat(events.OfType<RuntimeTextDeltaEvent>().Select(e => e.Text)));
+    }
+
+    [Theory]
+    [InlineData("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen4-35b-a3b")]
+    [InlineData("https://openrouter.ai/api/v1", "claude-sonnet-4")]
+    public async Task ChatCompletions_AliyunQwenAndClaude_OmitsFormatAndStructuredOutputs(string apiUrl, string model)
+    {
+        string? capturedBody = null;
+        var transport = new DelegateHandler(async (request, ct) =>
+        {
+            capturedBody = await request.Content!.ReadAsStringAsync(ct);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    $$$"""{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"{{{model}}}","choices":[{"index":0,"message":{"role":"assistant","content":"{\"ok\":true}"},"finish_reason":"stop"}]}""",
+                    Encoding.UTF8,
+                    "application/json")
+            };
+        });
+        using var client = QreModelProviderSelector.CreateDefault().CreateClient(new QreModelClientDescriptor
+        {
+            ApiUrl = new Uri(apiUrl),
+            ApiKey = "probe-key",
+            Model = model,
+            ApiMode = QreModelApiMode.ChatCompletions,
+            HttpClient = new HttpClient(transport)
+        });
+
+        await client.GetResponseAsync(
+            [new ChatMessage(ChatRole.User, "Return JSON.")],
+            new ChatOptions { ResponseFormat = ChatResponseFormat.Json },
+            TestContext.Current.CancellationToken);
+
+        Assert.NotNull(capturedBody);
+        using var doc = JsonDocument.Parse(capturedBody!);
+        var root = doc.RootElement;
+        Assert.Equal("json_object", root.GetProperty("response_format").GetProperty("type").GetString());
+        Assert.False(root.TryGetProperty("format", out _));
+        Assert.False(root.TryGetProperty("extra_body", out var extra) && extra.TryGetProperty("structured_outputs", out _));
+    }
+
+    [Fact]
     public async Task ChatCompletions_PreservesRequiredToolNameCaseExactly()
     {
         string? body = null;
