@@ -5,6 +5,10 @@ All notable changes to the `CodexFlow.QueryRuntime.Engine` and
 [Semantic Versioning](https://semver.org/); prerelease builds use
 `-preview.N`.
 
+## [0.27.4]
+
+- Upgrade the verified SDK to VllmChatClient **2.0.46**. Adds explicit Google OpenAI-compatible endpoint recognition (`/v1beta/openai`, `/chat/completions`), standard OpenAI `response_format`, top-level `temperature`/`top_p`/`max_tokens`, and `VllmChatOptions` thinking/reasoning mapping for `VllmGemini3ChatClient`; strips non-standard `format` and `extra_body.structured_outputs` on Aliyun/DashScope Qwen and Claude Chat Completions structured-output requests; ignores unsupported `ReasoningEffort` on `qwen3.8*` when `ThinkingEnabled` is `false`. Updates `QreTransportCapabilityMatrix` and offline diagnostics tests accordingly.
+
 ## [0.27.3]
 
 - Upgrade the verified SDK to VllmChatClient **2.0.45**. Chat Completions now streams text following a citation while retrieval tools remain available. Add coverage for citations split across provider frames.

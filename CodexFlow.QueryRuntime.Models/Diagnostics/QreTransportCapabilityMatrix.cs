@@ -70,7 +70,7 @@ public sealed record QreTransportCapability
 /// </summary>
 public static class QreTransportCapabilityMatrix
 {
-    public const string VerifiedSdkVersion = "2.0.45";
+    public const string VerifiedSdkVersion = "2.0.46";
 
     public const string SharedHostHttpClientScenario = QreCapabilityStatus.Unsupported;
 
@@ -140,10 +140,13 @@ public static class QreTransportCapabilityMatrix
                 switch (mode)
                 {
                     case QreApiModeNames.ChatCompletions:
-                        transforms.Add(TemperatureNestedOptions);
-                        transforms.Add(ChatLegacyJsonFormatField);
                         if (provider != "gemini")
                         {
+                            transforms.Add(TemperatureNestedOptions);
+                        }
+                        if (provider is not ("gemini" or "claude"))
+                        {
+                            transforms.Add(ChatLegacyJsonFormatField);
                             transforms.Add(StructuredOutputsExtraBody);
                         }
                         if (provider == "claude")
@@ -152,8 +155,6 @@ public static class QreTransportCapabilityMatrix
                         }
                         if (provider == "gemini")
                         {
-                            limitations.Add(MaxTokensDropped);
-                            limitations.Add(ResponseFormatDropped);
                             limitations.Add(ToolChoiceDropped);
                         }
                         if (provider == "deepseek")
